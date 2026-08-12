@@ -1,0 +1,22 @@
+{
+  "llm": {
+    "provider": "openai",
+    "model": "gpt-4o-mini"
+  },
+  "security": {
+    "sandbox": true,
+    "workspace": "/Users/joriza/Desktop/Repos/mktViewAI/apps/api/data/tenants/cmsqfxbnn0000scz274anzs7f/workspace",
+    "blocked_commands": [
+      "rm -rf",
+      "dd",
+      "mkfs",
+      "shutdown",
+      "reboot",
+      "chmod -R 777"
+    ]
+  },
+  "logging": {
+    "level": "info",
+    "file": "/Users/joriza/Desktop/Repos/mktViewAI/apps/api/data/tenants/cmsqfxbnn0000scz274anzs7f/logs/agent.log"
+  }
+}

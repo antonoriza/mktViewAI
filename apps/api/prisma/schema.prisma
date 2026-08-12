@@ -1,0 +1,55 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "sqlite"
+  url      = "file:./dev.db"
+}
+
+model User {
+  id           String    @id @default(cuid())
+  email        String    @unique
+  name         String
+  passwordHash String
+  role         String    @default("CLIENT") // ADMIN | CLIENT
+  tenantId     String?
+  tenant       Tenant?   @relation(fields: [tenantId], references: [id], onDelete: SetNull)
+  createdAt    DateTime  @default(now())
+  updatedAt    DateTime  @updatedAt
+}
+
+model Tenant {
+  id          String   @id @default(cuid())
+  name        String
+  status      String   @default("stopped") // active, stopped, error
+  llmProvider String   @default("openrouter") // openrouter, opencode
+  llmModel    String   @default("openai/gpt-4o-mini")
+  llmApiKey   String   // Encrypted string at rest
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  users       User[]
+  usageLogs   UsageLog[]
+}
+
+model UsageLog {
+  id               String   @id @default(cuid())
+  tenantId         String
+  tenant           Tenant   @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  timestamp        DateTime @default(now())
+  requestCount     Int      @default(1)
+  tokenCount       Int      @default(0)
+  estimatedCostUsd Float    @default(0.0)
+
+  @@index([tenantId])
+  @@index([timestamp])
+}
+
+model HostSnapshot {
+  id              String   @id @default(cuid())
+  timestamp       DateTime @default(now())
+  cpuPercent      Float
+  memoryMb        Float
+  activeProcesses Int
+}

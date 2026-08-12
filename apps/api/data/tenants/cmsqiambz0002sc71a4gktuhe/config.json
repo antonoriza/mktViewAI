@@ -1,0 +1,23 @@
+{
+  "llm": {
+    "provider": "openai",
+    "model": "opencode-v1",
+    "api_base": "https://api.opencode.ai/v1"
+  },
+  "security": {
+    "sandbox": true,
+    "workspace": "/Users/joriza/Desktop/Repos/mktViewAI/apps/api/data/tenants/cmsqiambz0002sc71a4gktuhe/workspace",
+    "blocked_commands": [
+      "rm -rf",
+      "dd",
+      "mkfs",
+      "shutdown",
+      "reboot",
+      "chmod -R 777"
+    ]
+  },
+  "logging": {
+    "level": "info",
+    "file": "/Users/joriza/Desktop/Repos/mktViewAI/apps/api/data/tenants/cmsqiambz0002sc71a4gktuhe/logs/agent.log"
+  }
+}

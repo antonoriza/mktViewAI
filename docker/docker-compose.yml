@@ -1,0 +1,48 @@
+# Docker Compose — Local Development
+# Run: docker compose -f docker/docker-compose.yml up
+#
+# For local laptop dev, you can also run services directly:
+#   cd apps/api && npm run dev          (API on :3001)
+#   cd apps/tenant-ui && npm run dev    (Tenant UI on :3002)
+#   cd apps/admin-ui && npm run dev     (Admin UI on :3003)
+
+services:
+  api:
+    build:
+      context: ..
+      dockerfile: apps/api/Dockerfile
+    ports:
+      - "3001:3001"
+    volumes:
+      - tenant-data:/data/tenants
+      - db-data:/data/db
+    environment:
+      - DATABASE_URL=file:/data/db/mktviewai.db
+      - ENCRYPTION_KEY=${ENCRYPTION_KEY}
+      - PICOCLAW_BINARY_PATH=/usr/local/bin/picoclaw
+      - TENANT_DATA_DIR=/data/tenants
+      - NODE_ENV=development
+      - API_PORT=3001
+    restart: unless-stopped
+    mem_limit: 512m
+    cpus: 1.0
+
+  nginx:
+    image: nginx:1-alpine
+    ports:
+      - "80:80"
+    volumes:
+      - ./nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+      - tenant-ui-dist:/var/www/tenant-ui:ro
+      - admin-ui-dist:/var/www/admin-ui:ro
+    depends_on:
+      - api
+    restart: unless-stopped
+    mem_limit: 64m
+    cpus: 0.25
+
+volumes:
+  tenant-data:
+  db-data:
+  tenant-ui-dist:
+  admin-ui-dist:
