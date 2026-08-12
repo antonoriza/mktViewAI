@@ -4,23 +4,6 @@ import type { Tenant } from '@mktviewai/shared';
 import { config } from '../config.js';
 import { logger } from '../utils/logger.js';
 
-export interface AgentEngineConfig {
-  llm: {
-    provider: string;
-    model: string;
-    api_base?: string;
-  };
-  security: {
-    sandbox: boolean;
-    workspace: string;
-    blocked_commands: string[];
-  };
-  logging: {
-    level: string;
-    file: string;
-  };
-}
-
 export class ConfigGenerator {
   static getTenantBaseDir(tenantId: string): string {
     return path.resolve(config.TENANT_DATA_DIR, tenantId);
@@ -34,8 +17,19 @@ export class ConfigGenerator {
     return path.join(this.getTenantBaseDir(tenantId), 'logs');
   }
 
+  /**
+   * picoclaw (white-labeled as "mktView Engine") reads its configuration from
+   * `$HOME/.picoclaw/config.json`. The white-labeled build may also resolve the
+   * home directory as `$HOME/.mktView Engine`, so we write to both locations to
+   * be safe.
+   */
+  static getConfigDirs(tenantId: string): string[] {
+    const base = this.getTenantBaseDir(tenantId);
+    return [path.join(base, '.picoclaw'), path.join(base, '.mktView Engine')];
+  }
+
   static getConfigFilePath(tenantId: string): string {
-    return path.join(this.getTenantBaseDir(tenantId), 'config.json');
+    return path.join(this.getConfigDirs(tenantId)[0], 'config.json');
   }
 
   static async ensureTenantDirs(tenantId: string): Promise<void> {
@@ -46,44 +40,52 @@ export class ConfigGenerator {
     await fs.mkdir(baseDir, { recursive: true });
     await fs.mkdir(workspaceDir, { recursive: true });
     await fs.mkdir(logsDir, { recursive: true });
+    for (const dir of this.getConfigDirs(tenantId)) {
+      await fs.mkdir(dir, { recursive: true });
+    }
   }
 
-  static async generateConfig(tenant: Tenant): Promise<string> {
+  static async generateConfig(tenant: Tenant, apiKey?: string): Promise<string> {
     await this.ensureTenantDirs(tenant.id);
 
     const workspaceDir = this.getWorkspaceDir(tenant.id);
-    const logFilePath = path.join(this.getLogsDir(tenant.id), 'agent.log');
 
     let apiBase: string | undefined = undefined;
     let providerName: string = tenant.llmProvider;
 
     if (tenant.llmProvider === 'openrouter') {
-      providerName = 'openai';
+      providerName = 'openrouter';
       apiBase = 'https://openrouter.ai/api/v1';
-    } else if (tenant.llmProvider === 'opencode') {
+    } else if (tenant.llmProvider === 'openai') {
       providerName = 'openai';
-      apiBase = 'https://api.opencode.ai/v1';
+      apiBase = 'https://api.openai.com/v1';
+    } else if (tenant.llmProvider === 'anthropic') {
+      providerName = 'anthropic';
+      apiBase = 'https://api.anthropic.com/v1';
     }
 
-    const agentConfig: AgentEngineConfig = {
-      llm: {
-        provider: providerName,
-        model: tenant.llmModel,
-        ...(apiBase ? { api_base: apiBase } : {}),
-      },
-      security: {
-        sandbox: true,
-        workspace: workspaceDir,
-        blocked_commands: ['rm -rf', 'dd', 'mkfs', 'shutdown', 'reboot', 'chmod -R 777'],
-      },
-      logging: {
-        level: 'info',
-        file: logFilePath,
+    const agentConfig = {
+      model_list: [
+        {
+          model_name: tenant.llmModel,
+          model: tenant.llmModel,
+          provider: providerName,
+          ...(apiBase ? { api_base: apiBase } : {}),
+          api_keys: apiKey ? [apiKey] : [],
+        },
+      ],
+      agents: {
+        defaults: {
+          model_name: tenant.llmModel,
+        },
       },
     };
 
     const configPath = this.getConfigFilePath(tenant.id);
-    await fs.writeFile(configPath, JSON.stringify(agentConfig, null, 2), 'utf-8');
+    for (const dir of this.getConfigDirs(tenant.id)) {
+      const target = path.join(dir, 'config.json');
+      await fs.writeFile(target, JSON.stringify(agentConfig, null, 2), 'utf-8');
+    }
     logger.info({ tenantId: tenant.id, provider: tenant.llmProvider, configPath }, 'Generated mktView Agent config file');
 
     return configPath;

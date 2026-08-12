@@ -1,148 +1,111 @@
 import { Router, type Request, type Response } from 'express';
 import bcrypt from 'bcryptjs';
+import { z } from 'zod';
 import { PrismaClient } from '@prisma/client';
-import type { ApiResponse, AuthResponse } from '@mktviewai/shared';
+import type { AuthResponse } from '@mktviewai/shared';
+import { authMiddleware, signSession } from '../middleware/auth.js';
 
 const router = Router();
 const prisma = new PrismaClient();
 
-// In-memory session token store (token -> UserAccount)
-const sessions = new Map<string, any>();
+const loginSchema = z.object({
+  email: z.string().email('Correo electrónico inválido'),
+  password: z.string().min(1, 'La contraseña es requerida'),
+});
+
+function toAuthResponse(user: any): AuthResponse {
+  return {
+    user: {
+      id: user.id,
+      email: user.email,
+      name: user.name,
+      role: user.role,
+      tenantId: user.tenantId ?? null,
+      createdAt: user.createdAt.toISOString(),
+    },
+    token: signSession({
+      sub: user.id,
+      role: user.role,
+      tenantId: user.tenantId ?? null,
+      email: user.email,
+      name: user.name,
+    }),
+    ...(user.tenant
+      ? {
+          client: {
+            id: user.tenant.id,
+            name: user.tenant.name,
+            status: user.tenant.status,
+            llmProvider: user.tenant.llmProvider,
+            llmModel: user.tenant.llmModel,
+            llmApiKey: '••••••••',
+            createdAt: user.tenant.createdAt.toISOString(),
+            updatedAt: user.tenant.updatedAt.toISOString(),
+          },
+        }
+      : {}),
+  };
+}
 
 /**
  * POST /api/auth/login
- * Real authentication for Admin and Client accounts.
+ * Email + password authentication shared by both portals.
  */
 router.post('/login', async (req: Request, res: Response) => {
   try {
-    const { email, password, clientId, role } = req.body;
-
-    // 1. Client Direct Account Selection
-    if (clientId && role === 'CLIENT') {
-      const tenant = await prisma.tenant.findUnique({ where: { id: clientId } });
-      if (!tenant) {
-        return res.status(404).json({ success: false, error: 'Cuenta de cliente no encontrada' });
-      }
-
-      let user = await prisma.user.findFirst({ where: { tenantId: tenant.id } });
-      if (!user) {
-        // Fallback user if missing
-        user = await prisma.user.create({
-          data: {
-            email: `client_${tenant.id.slice(-6)}@mktview.ai`,
-            name: tenant.name,
-            passwordHash: await bcrypt.hash('client-pass-2026', 10),
-            role: 'CLIENT',
-            tenantId: tenant.id,
-          },
-        });
-      }
-
-      const token = `mkt_sess_client_${user.id}_${Date.now()}`;
-      const authData: AuthResponse = {
-        user: {
-          id: user.id,
-          email: user.email,
-          name: user.name,
-          role: 'CLIENT',
-          tenantId: tenant.id,
-          createdAt: user.createdAt.toISOString(),
-        },
-        token,
-        client: {
-          id: tenant.id,
-          name: tenant.name,
-          status: tenant.status as any,
-          llmProvider: tenant.llmProvider as any,
-          llmModel: tenant.llmModel,
-          llmApiKey: '●●●●●●●●',
-          createdAt: tenant.createdAt.toISOString(),
-          updatedAt: tenant.updatedAt.toISOString(),
-        },
-      };
-
-      sessions.set(token, authData);
-      return res.json({ success: true, data: authData });
-    }
-
-    // 2. Email + Password Authentication
-    if (!email) {
-      return res.status(400).json({ success: false, error: 'Correo electrónico es requerido' });
-    }
+    const { email, password } = loginSchema.parse(req.body);
+    const normalizedEmail = email.trim().toLowerCase();
 
     const user = await prisma.user.findUnique({
-      where: { email },
+      where: { email: normalizedEmail },
       include: { tenant: true },
     });
 
     if (!user) {
-      return res.status(401).json({ success: false, error: 'Credenciales inválidas' });
+      return res.status(401).json({ success: false, error: 'Credenciales inválidas.' });
     }
 
-    if (password) {
-      const isMatch = await bcrypt.compare(password, user.passwordHash);
-      if (!isMatch) {
-        return res.status(401).json({ success: false, error: 'Credenciales inválidas' });
-      }
+    const isMatch = await bcrypt.compare(password, user.passwordHash);
+    if (!isMatch) {
+      return res.status(401).json({ success: false, error: 'Credenciales inválidas.' });
     }
 
-    const token = `mkt_sess_${user.role.toLowerCase()}_${user.id}_${Date.now()}`;
-    const authData: AuthResponse = {
-      user: {
-        id: user.id,
-        email: user.email,
-        name: user.name,
-        role: user.role as any,
-        tenantId: user.tenantId,
-        createdAt: user.createdAt.toISOString(),
-      },
-      token,
-      ...(user.tenant
-        ? {
-            client: {
-              id: user.tenant.id,
-              name: user.tenant.name,
-              status: user.tenant.status as any,
-              llmProvider: user.tenant.llmProvider as any,
-              llmModel: user.tenant.llmModel,
-              llmApiKey: '●●●●●●●●',
-              createdAt: user.tenant.createdAt.toISOString(),
-              updatedAt: user.tenant.updatedAt.toISOString(),
-            },
-          }
-        : {}),
-    };
-
-    sessions.set(token, authData);
-    return res.json({ success: true, data: authData });
+    res.json({ success: true, data: toAuthResponse(user) });
   } catch (err: any) {
-    return res.status(500).json({ success: false, error: err.message || 'Error de autenticación' });
+    if (err?.name === 'ZodError') {
+      return res.status(400).json({ success: false, error: err.issues?.[0]?.message || 'Datos de inicio de sesión inválidos.' });
+    }
+    res.status(500).json({ success: false, error: 'Error al iniciar sesión. Intenta nuevamente.' });
   }
 });
 
 /**
  * GET /api/auth/me
- * Validates active session token.
+ * Validates the session token and returns fresh user data from the database.
  */
-router.get('/me', async (req: Request, res: Response) => {
-  const token = req.headers.authorization?.replace('Bearer ', '');
-  if (!token || !sessions.has(token)) {
-    return res.status(401).json({ success: false, error: 'No autorizado / Sesión expirada' });
-  }
+router.get('/me', authMiddleware, async (req: Request, res: Response) => {
+  try {
+    const user = await prisma.user.findUnique({
+      where: { id: req.auth!.userId },
+      include: { tenant: true },
+    });
 
-  const authData = sessions.get(token);
-  return res.json({ success: true, data: authData });
+    if (!user) {
+      return res.status(401).json({ success: false, error: 'La cuenta ya no existe o fue desactivada.' });
+    }
+
+    res.json({ success: true, data: toAuthResponse(user) });
+  } catch (err) {
+    res.status(500).json({ success: false, error: 'Error al validar la sesión.' });
+  }
 });
 
 /**
  * POST /api/auth/logout
+ * Sessions are stateless; the client clears its stored token.
  */
 router.post('/logout', (req: Request, res: Response) => {
-  const token = req.headers.authorization?.replace('Bearer ', '');
-  if (token) {
-    sessions.delete(token);
-  }
-  return res.json({ success: true, data: { message: 'Sesión cerrada correctamente' } });
+  res.json({ success: true, data: { message: 'Sesión cerrada correctamente' } });
 });
 
 export default router;

@@ -1,97 +1,102 @@
 import { Router } from 'express';
 import { z } from 'zod';
 import type { PrismaClient } from '@prisma/client';
+import type { LLMProvider } from '@mktviewai/shared';
 import { config } from '../config.js';
+import { requireRole } from '../middleware/auth.js';
 import { ConfigGenerator } from '../services/config-generator.js';
+import { chatWithLLM, LLMConnectivityChecker } from '../services/llm-client.js';
 import { ProcessManager } from '../services/process-manager.js';
-import { encrypt } from '../utils/crypto.js';
+import { decrypt, encrypt } from '../utils/crypto.js';
+import { logger } from '../utils/logger.js';
+
+const LLM_PROVIDERS = ['openrouter', 'openai', 'anthropic'] as const;
 
 const createTenantSchema = z.object({
-  name: z.string().min(2).max(50),
-  llmProvider: z.enum(['openrouter', 'opencode', 'openai', 'anthropic']),
+  name: z.string().min(2, 'El nombre debe tener al menos 2 caracteres').max(50),
+  llmProvider: z.enum(LLM_PROVIDERS),
   llmModel: z.string().min(1),
-  llmApiKey: z.string().min(1),
+  llmApiKey: z.string().min(1, 'La API Key es requerida'),
 });
 
 const updateTenantSchema = z.object({
   name: z.string().min(2).max(50).optional(),
-  llmProvider: z.enum(['openrouter', 'opencode', 'openai', 'anthropic']).optional(),
+  llmProvider: z.enum(LLM_PROVIDERS).optional(),
   llmModel: z.string().min(1).optional(),
   llmApiKey: z.string().min(1).optional(),
   maxMemoryMb: z.number().min(32).max(512).optional(),
 });
 
 const chatSchema = z.object({
-  message: z.string().min(1),
+  message: z.string().min(1, 'El mensaje no puede estar vacío').max(4000),
 });
+
+const adminOnly = requireRole('ADMIN');
+
+function safeTenant(t: any, process: any, connectivity?: any) {
+  return {
+    ...t,
+    llmApiKey: '••••••••',
+    process: process ?? null,
+    ...(connectivity ? { connectivity } : {}),
+  };
+}
 
 export function createTenantsRouter(prisma: PrismaClient): Router {
   const router = Router();
   const pm = ProcessManager.getInstance(prisma);
+  const connectivity = new LLMConnectivityChecker();
 
-  // POST /api/tenants — Create new tenant & spawn PicoClaw
-  router.post('/', async (req, res, next) => {
+  // POST /api/tenants — Create new tenant (admin only)
+  router.post('/', adminOnly, async (req, res, next) => {
     try {
       const body = createTenantSchema.parse(req.body);
-      const slug = body.name
-        .toLowerCase()
-        .replace(/[^a-z0-9]+/g, '-')
-      const { name, llmProvider, llmModel, llmApiKey } = createTenantSchema.parse(req.body);
 
-      const encryptedKey = encrypt(llmApiKey, config.ENCRYPTION_KEY);
+      const encryptedKey = encrypt(body.llmApiKey, config.ENCRYPTION_KEY);
 
       const tenant = await prisma.tenant.create({
         data: {
-          name,
-          llmProvider,
-          llmModel,
+          name: body.name,
+          llmProvider: body.llmProvider,
+          llmModel: body.llmModel,
           llmApiKey: encryptedKey,
-          status: 'starting',
+          status: 'stopped',
         },
       });
 
-      // Spawn PicoClaw process
       const processInfo = await pm.spawn(tenant.id);
-
-      // Never return encryptedKey or API key
-      const safeTenant = { ...tenant, llmApiKey: '••••••••' };
 
       res.status(201).json({
         success: true,
-        data: {
-          ...safeTenant,
-          process: processInfo,
-        },
+        data: safeTenant(tenant, processInfo),
       });
     } catch (err) {
       next(err);
     }
   });
 
-  // GET /api/tenants — List all tenants
+  // GET /api/tenants — List tenants. ADMIN: all. CLIENT: own account only.
   router.get('/', async (req, res, next) => {
     try {
+      const isAdmin = req.auth?.role === 'ADMIN';
       const tenants = await prisma.tenant.findMany({
+        where: isAdmin ? undefined : { id: req.auth!.tenantId ?? undefined },
         orderBy: { createdAt: 'desc' },
       });
 
-      const data = tenants.map((t) => {
+      const data: any[] = [];
+      for (const t of tenants) {
         const proc = pm.getStatus(t.id);
-        return {
-          ...t,
-          llmApiKey: '••••••••',
-          process: proc || {
-            tenantId: t.id,
-            pid: null,
-            status: t.status === 'active' ? 'running' : 'stopped',
-            uptimeSeconds: 0,
-            memoryMb: 0,
-            restartCount: 0,
-            lastStarted: null,
-            lastError: null,
-          },
-        };
-      });
+
+        // Clients get a real LLM connectivity check instead of process internals;
+        // admins manage the process supervisor directly.
+        if (isAdmin) {
+          data.push(safeTenant(t, proc));
+        } else {
+          const conn = await connectivity.check(t as any);
+          data.push(safeTenant(t, proc, conn));
+        }
+      }
 
       res.json({ success: true, data });
     } catch (err) {
@@ -99,97 +104,76 @@ export function createTenantsRouter(prisma: PrismaClient): Router {
     }
   });
 
-  // GET /api/tenants/:id — Get tenant detail
-  router.get('/:id', async (req, res, next) => {
+  // GET /api/tenants/:id — Tenant detail (admin only)
+  router.get('/:id', adminOnly, async (req, res, next) => {
     try {
-      const { id } = req.params;
+      const id = String(req.params.id);
       const tenant = await prisma.tenant.findUnique({ where: { id } });
 
       if (!tenant) {
-        res.status(404).json({ success: false, error: 'Tenant not found' });
+        res.status(404).json({ success: false, error: 'Cliente no encontrado' });
         return;
       }
 
       const proc = pm.getStatus(tenant.id);
-      const safeTenant = { ...tenant, llmApiKey: '••••••••' };
-
-      res.json({
-        success: true,
-        data: {
-          ...safeTenant,
-          process: proc,
-        },
-      });
+      res.json({ success: true, data: safeTenant(tenant, proc) });
     } catch (err) {
       next(err);
     }
   });
 
-  // PUT /api/tenants/:id — Update tenant config
-  router.put('/:id', async (req, res, next) => {
+  // PUT /api/tenants/:id — Update tenant config (admin only)
+  router.put('/:id', adminOnly, async (req, res, next) => {
     try {
-      const { id } = req.params;
+      const id = String(req.params.id);
       const body = updateTenantSchema.parse(req.body);
 
       const existing = await prisma.tenant.findUnique({ where: { id } });
       if (!existing) {
-        res.status(404).json({ success: false, error: 'Tenant not found' });
+        res.status(404).json({ success: false, error: 'Cliente no encontrado' });
         return;
       }
 
       const updateData: any = {};
-      if (body.name) updateData.name = body.name;
-      if (body.llmProvider) updateData.llmProvider = body.llmProvider;
-      if (body.llmModel) updateData.llmModel = body.llmModel;
-      if (body.maxMemoryMb) updateData.maxMemoryMb = body.maxMemoryMb;
-      if (body.llmApiKey) {
+      if (body.name !== undefined) updateData.name = body.name;
+      if (body.llmProvider !== undefined) updateData.llmProvider = body.llmProvider;
+      if (body.llmModel !== undefined) updateData.llmModel = body.llmModel;
+      if (body.maxMemoryMb !== undefined) updateData.maxMemoryMb = body.maxMemoryMb;
+      if (body.llmApiKey !== undefined) {
         updateData.llmApiKey = encrypt(body.llmApiKey, config.ENCRYPTION_KEY);
       }
 
-      const updated = await prisma.tenant.update({
-        where: { id },
-        data: updateData,
-      });
+      const updated = await prisma.tenant.update({ where: { id }, data: updateData });
 
-      // Restart process to apply new config
-      let proc = null;
-      if (updated.status === 'active') {
-        proc = await pm.restart(updated.id);
-      } else {
-        proc = pm.getStatus(updated.id);
-      }
+      // Restart process to apply the new config
+      const proc = updated.status === 'active'
+        ? await pm.restart(updated.id)
+        : pm.getStatus(updated.id);
 
-      res.json({
-        success: true,
-        data: {
-          ...updated,
-          llmApiKey: '••••••••',
-          process: proc,
-        },
-      });
+      res.json({ success: true, data: safeTenant(updated, proc) });
     } catch (err) {
       next(err);
     }
   });
 
-  // DELETE /api/tenants/:id — Delete tenant & files
-  router.delete('/:id', async (req, res, next) => {
+  // DELETE /api/tenants/:id — Delete tenant (admin only)
+  router.delete('/:id', adminOnly, async (req, res, next) => {
     try {
-      const { id } = req.params;
+      const id = String(req.params.id);
       await pm.kill(id);
       await ConfigGenerator.cleanupTenantDirs(id);
       await prisma.tenant.delete({ where: { id } });
 
-      res.json({ success: true, message: 'Tenant deleted successfully' });
+      res.json({ success: true, message: 'Cliente eliminado correctamente' });
     } catch (err) {
       next(err);
     }
   });
 
-  // POST /api/tenants/:id/start
-  router.post('/:id/start', async (req, res, next) => {
+  // POST /api/tenants/:id/start (admin only)
+  router.post('/:id/start', adminOnly, async (req, res, next) => {
     try {
-      const { id } = req.params;
+      const id = String(req.params.id);
       const proc = await pm.spawn(id);
       res.json({ success: true, data: proc });
     } catch (err) {
@@ -197,21 +181,21 @@ export function createTenantsRouter(prisma: PrismaClient): Router {
     }
   });
 
-  // POST /api/tenants/:id/stop
-  router.post('/:id/stop', async (req, res, next) => {
+  // POST /api/tenants/:id/stop (admin only)
+  router.post('/:id/stop', adminOnly, async (req, res, next) => {
     try {
-      const { id } = req.params;
+      const id = String(req.params.id);
       await pm.kill(id);
-      res.json({ success: true, message: 'Tenant process stopped' });
+      res.json({ success: true, message: 'Proceso del cliente detenido' });
     } catch (err) {
       next(err);
     }
   });
 
-  // POST /api/tenants/:id/restart
-  router.post('/:id/restart', async (req, res, next) => {
+  // POST /api/tenants/:id/restart (admin only)
+  router.post('/:id/restart', adminOnly, async (req, res, next) => {
     try {
-      const { id } = req.params;
+      const id = String(req.params.id);
       const proc = await pm.restart(id);
       res.json({ success: true, data: proc });
     } catch (err) {
@@ -219,11 +203,11 @@ export function createTenantsRouter(prisma: PrismaClient): Router {
     }
   });
 
-  // GET /api/tenants/:id/logs
-  router.get('/:id/logs', async (req, res, next) => {
+  // GET /api/tenants/:id/logs (admin only)
+  router.get('/:id/logs', adminOnly, async (req, res, next) => {
     try {
-      const { id } = req.params;
-      const lines = parseInt((req.query.lines as string) || '100', 10);
+      const id = String(req.params.id);
+      const lines = Math.min(parseInt((req.query.lines as string) || '100', 10), 500);
       const logs = pm.getLogs(id, lines);
       res.json({ success: true, data: logs });
     } catch (err) {
@@ -231,46 +215,71 @@ export function createTenantsRouter(prisma: PrismaClient): Router {
     }
   });
 
-  // POST /api/tenants/:id/chat — Interact with tenant's PicoClaw instance
+  // POST /api/tenants/:id/chat — Real LLM interaction.
+  // Allowed for the tenant's own client user and for admins (test mode).
   router.post('/:id/chat', async (req, res, next) => {
     try {
-      const { id } = req.params;
-      const { message } = chatSchema.parse(req.body);
+      const id = String(req.params.id);
 
-      const tenant = await prisma.tenant.findUnique({ where: { id } });
-      if (!tenant) {
-        res.status(404).json({ success: false, error: 'Tenant not found' });
+      const isAdmin = req.auth?.role === 'ADMIN';
+      if (!isAdmin && req.auth?.tenantId !== id) {
+        res.status(403).json({ success: false, error: 'No tienes permisos sobre este cliente.' });
         return;
       }
 
-      // Check if active, spawn if stopped
-      let proc = pm.getStatus(id);
-      if (!proc || proc.status !== 'running') {
-        proc = await pm.spawn(id);
+      const { message } = chatSchema.parse(req.body);
+      const tenant = await prisma.tenant.findUnique({ where: { id } });
+      if (!tenant) {
+        res.status(404).json({ success: false, error: 'Cliente no encontrado' });
+        return;
       }
 
-      // Simulated agent response (in production, proxies to Unix socket or gateway API)
-      const simulatedReply = `¡Hola! Soy tu asistente de Inteligencia Artificial mktView Engine (conectado con ${tenant.llmProvider}/${tenant.llmModel}). Procesé tu solicitud correctamente: "${message}".`;
+      let apiKey = '';
+      try {
+        apiKey = decrypt(tenant.llmApiKey, config.ENCRYPTION_KEY);
+      } catch (e) {
+        logger.error({ tenantId: id }, 'Failed to decrypt tenant API key');
+        res.status(500).json({ success: false, error: 'La API Key almacenada está corrupta. El administrador debe reingresarla.' });
+        return;
+      }
 
-      // Log usage token
+      const result = await chatWithLLM({
+        provider: tenant.llmProvider as LLMProvider,
+        model: tenant.llmModel,
+        apiKey,
+        message,
+      });
+
       await prisma.usageLog.create({
         data: {
           tenantId: tenant.id,
           requestCount: 1,
-          tokenCount: 85,
-          estimatedCostUsd: 0.0002,
+          tokenCount: result.usage.totalTokens,
+          estimatedCostUsd: result.usage.costUsd,
         },
       });
 
       res.json({
         success: true,
         data: {
-          reply: simulatedReply,
-          tokensUsed: Math.floor(message.length * 1.5 + simulatedReply.length * 1.2),
+          reply: result.reply,
+          tokensUsed: result.usage.totalTokens,
+          promptTokens: result.usage.promptTokens,
+          completionTokens: result.usage.completionTokens,
+          provider: tenant.llmProvider,
+          model: tenant.llmModel,
         },
       });
-    } catch (err) {
-      next(err);
+    } catch (err: any) {
+      if (err?.name === 'ZodError') {
+        res.status(400).json({ success: false, error: err.issues?.[0]?.message || 'Mensaje inválido.' });
+        return;
+      }
+      if (err?.message?.includes('No se pudo conectar')) {
+        res.status(502).json({ success: false, error: err.message });
+        return;
+      }
+      res.status(502).json({ success: false, error: err?.message || 'Error al comunicarse con el proveedor de IA.' });
     }
   });
 

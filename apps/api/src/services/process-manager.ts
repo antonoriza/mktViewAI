@@ -1,5 +1,6 @@
-import { spawn, type ChildProcess } from 'node:child_process';
+import { spawn, execFileSync, type ChildProcess } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import type { ProcessInfo } from '@mktviewai/shared';
 import { PROCESS_LIMITS } from '@mktviewai/shared';
@@ -15,7 +16,8 @@ interface ManagedProcess {
   pid: number | null;
   status: 'running' | 'stopped' | 'crashed';
   uptimeSeconds: number;
-  memoryMb: number;
+  memoryMb: number | null;
+  memoryMeasuredAt: number;
   restartCount: number;
   lastStarted: string | null;
   lastError: string | null;
@@ -49,9 +51,6 @@ export class ProcessManager {
       await this.kill(tenantId);
     }
 
-    const configPath = await ConfigGenerator.generateConfig(tenant as any);
-    const workspaceDir = ConfigGenerator.getWorkspaceDir(tenantId);
-
     let decryptedKey = '';
     try {
       decryptedKey = decrypt(tenant.llmApiKey, config.ENCRYPTION_KEY);
@@ -59,7 +58,11 @@ export class ProcessManager {
       decryptedKey = tenant.llmApiKey;
     }
 
-    const binaryPath = path.resolve(config.AGENT_BINARY_PATH);
+    await ConfigGenerator.generateConfig(tenant as any, decryptedKey);
+    const workspaceDir = ConfigGenerator.getWorkspaceDir(tenantId);
+
+    const resolvedBinary = config.AGENT_BINARY_PATH || config.PICOCLAW_BINARY_PATH;
+    const binaryPath = path.resolve(resolvedBinary);
     const binaryExists = fs.existsSync(binaryPath);
 
     const managed: ManagedProcess = {
@@ -68,7 +71,8 @@ export class ProcessManager {
       pid: null,
       status: 'running',
       uptimeSeconds: 0,
-      memoryMb: 0,
+      memoryMb: null,
+      memoryMeasuredAt: 0,
       restartCount: 0,
       lastStarted: new Date().toISOString(),
       lastError: null,
@@ -76,64 +80,78 @@ export class ProcessManager {
       startedAtTimestamp: Date.now(),
     };
 
-    if (binaryExists) {
-      try {
-        const child = spawn(binaryPath, ['-c', configPath], {
-          cwd: workspaceDir,
-          env: {
-            ...process.env,
-            PICOCLAW_LLM_API_KEY: decryptedKey,
-            HOME: ConfigGenerator.getTenantBaseDir(tenantId),
-          },
-          stdio: ['ignore', 'pipe', 'pipe'],
-        });
+    if (!binaryExists) {
+      const errorMessage = `No se encontró el binario del agente en ${binaryPath}. Verifica AGENT_BINARY_PATH en el servidor.`;
+      logger.error({ tenantId, binaryPath }, 'Agent binary not found');
+      managed.status = 'crashed';
+      managed.pid = null;
+      managed.lastError = errorMessage;
+      managed.lastStarted = null;
+      this.appendLog(tenantId, `[ERROR] ${errorMessage}`);
+      this.processes.set(tenantId, managed);
+      await this.prisma.tenant.update({
+        where: { id: tenantId },
+        data: { status: 'error' },
+      });
+      return this.toProcessInfo(managed);
+    }
 
-        managed.process = child;
-        managed.pid = child.pid || null;
+    try {
+      const child = spawn(binaryPath, ['gateway', '-E'], {
+        cwd: workspaceDir,
+        env: {
+          ...process.env,
+          PICOCLAW_LLM_API_KEY: decryptedKey,
+          ...(tenant.llmProvider === 'anthropic'
+            ? { ANTHROPIC_API_KEY: decryptedKey }
+            : { OPENAI_API_KEY: decryptedKey }),
+          HOME: ConfigGenerator.getTenantBaseDir(tenantId),
+        },
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
 
-        child.stdout?.on('data', (chunk) => {
-          this.appendLog(tenantId, chunk.toString());
-        });
+      managed.process = child;
+      managed.pid = child.pid || null;
 
-        child.stderr?.on('data', (chunk) => {
-          this.appendLog(tenantId, chunk.toString());
-        });
+      child.stdout?.on('data', (chunk) => {
+        this.appendLog(tenantId, chunk.toString());
+      });
 
-        child.on('exit', (code, signal) => {
-          logger.info({ tenantId, code, signal }, 'Agent process exited');
-          this.handleExit(tenantId, code);
-        });
+      child.stderr?.on('data', (chunk) => {
+        this.appendLog(tenantId, chunk.toString());
+      });
 
-        child.on('error', (err) => {
-          logger.error({ tenantId, error: err }, 'Agent process error');
-          managed.lastError = err.message;
-          managed.status = 'crashed';
-        });
+      child.on('exit', (code, signal) => {
+        logger.info({ tenantId, code, signal }, 'Agent process exited');
+        this.handleExit(tenantId, code);
+      });
 
-        logger.info({ tenantId, pid: child.pid }, 'Spawned mktView AI Agent process');
-      } catch (err: any) {
-        logger.error({ tenantId, error: err }, 'Failed to spawn Agent binary');
-        managed.status = 'crashed';
+      child.on('error', (err) => {
+        logger.error({ tenantId, error: err }, 'Agent process error');
         managed.lastError = err.message;
-      }
-    } else {
-      logger.warn(
-        { tenantId, binaryPath },
-        'Agent binary not found at path. Running in simulated active process mode for dev testing.'
-      );
-      managed.pid = Math.floor(10000 + Math.random() * 89999);
-      this.appendLog(
-        tenantId,
-        `[SYSTEM] mktView AI Agent Engine started for client ${tenantId}`
-      );
+        managed.status = 'crashed';
+      });
+
+      logger.info({ tenantId, pid: child.pid }, 'Spawned mktView AI Agent process');
+    } catch (err: any) {
+      logger.error({ tenantId, error: err }, 'Failed to spawn Agent binary');
+      managed.status = 'crashed';
+      managed.lastError = err.message;
     }
 
     this.processes.set(tenantId, managed);
 
-    await this.prisma.tenant.update({
-      where: { id: tenantId },
-      data: { status: 'active' },
-    });
+    if (managed.status === 'running') {
+      await this.prisma.tenant.update({
+        where: { id: tenantId },
+        data: { status: 'active' },
+      });
+    } else {
+      await this.prisma.tenant.update({
+        where: { id: tenantId },
+        data: { status: 'error' },
+      });
+    }
 
     return this.toProcessInfo(managed);
   }
@@ -242,7 +260,95 @@ export class ProcessManager {
   private updateUptime(managed: ManagedProcess) {
     if (managed.status === 'running' && managed.startedAtTimestamp) {
       managed.uptimeSeconds = Math.floor((Date.now() - managed.startedAtTimestamp) / 1000);
-      managed.memoryMb = 10 + (managed.pid ? managed.pid % 5 : 2);
+      // Measure per-process RSS but throttle to avoid hammering ps/proc on
+      // every status poll (cached for 2 seconds).
+      const now = Date.now();
+      if (managed.pid && now - managed.memoryMeasuredAt > 2000) {
+        managed.memoryMb = this.measureProcessMemoryMb(managed.pid);
+        managed.memoryMeasuredAt = now;
+      }
+    } else {
+      managed.memoryMb = null;
+    }
+  }
+
+  /**
+   * Measures the resident set size (RSS) of the given PID plus all of its
+   * descendant processes, returning the total in megabytes.
+   * Cross-platform: /proc on Linux, `ps` on macOS/BSD. Returns null when the
+   * platform does not expose the data or the process is gone.
+   */
+  private measureProcessMemoryMb(pid: number): number | null {
+    try {
+      const pids = this.collectProcessTree(pid);
+      let totalKb = 0;
+      let measured = false;
+
+      for (const p of pids) {
+        const rssKb = this.getProcessRssKb(p);
+        if (rssKb != null) {
+          totalKb += rssKb;
+          measured = true;
+        }
+      }
+
+      return measured ? Math.round(totalKb / 1024) : null;
+    } catch {
+      return null;
+    }
+  }
+
+  private collectProcessTree(pid: number): number[] {
+    const result = [pid];
+    const queue = [pid];
+
+    while (queue.length > 0) {
+      const current = queue.shift()!;
+      const children = this.getChildPids(current);
+      for (const child of children) {
+        if (!result.includes(child)) {
+          result.push(child);
+          queue.push(child);
+        }
+      }
+    }
+
+    return result;
+  }
+
+  private getChildPids(pid: number): number[] {
+    try {
+      if (os.platform() === 'linux') {
+        const childrenPath = path.join('/proc', String(pid), 'children');
+        if (!fs.existsSync(childrenPath)) return [];
+        const raw = fs.readFileSync(childrenPath, 'utf8').trim();
+        if (!raw) return [];
+        return raw.split(/\s+/).map((v) => parseInt(v, 10)).filter((v) => !Number.isNaN(v));
+      }
+
+      const out = execFileSync('pgrep', ['-P', String(pid)], { encoding: 'utf8' }).trim();
+      if (!out) return [];
+      return out.split(/\s+/).map((v) => parseInt(v, 10)).filter((v) => !Number.isNaN(v));
+    } catch {
+      return [];
+    }
+  }
+
+  private getProcessRssKb(pid: number): number | null {
+    try {
+      if (os.platform() === 'linux') {
+        const statusPath = path.join('/proc', String(pid), 'status');
+        const status = fs.readFileSync(statusPath, 'utf8');
+        const match = status.match(/VmRSS:\s+(\d+)\s+kB/);
+        return match ? parseInt(match[1], 10) : null;
+      }
+
+      const out = execFileSync('ps', ['-o', 'rss=', '-p', String(pid)], { encoding: 'utf8' }).trim();
+      if (!out) return null;
+      const kb = parseInt(out, 10);
+      return Number.isNaN(kb) ? null : kb;
+    } catch {
+      return null;
     }
   }
 

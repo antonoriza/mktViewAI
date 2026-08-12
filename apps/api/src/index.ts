@@ -3,7 +3,8 @@ import { PrismaClient } from '@prisma/client';
 import { config } from './config.js';
 import { errorHandler } from './middleware/error-handler.js';
 import { rateLimiter } from './middleware/rate-limiter.js';
-import { authMiddleware, setupSecurityMiddleware } from './middleware/security.js';
+import { authMiddleware, requireRole } from './middleware/auth.js';
+import { setupSecurityMiddleware } from './middleware/security.js';
 import { createAdminRouter } from './routes/admin.js';
 import authRouter from './routes/auth.js';
 import { createHealthRouter } from './routes/health.js';
@@ -37,7 +38,7 @@ async function bootstrap() {
   app.use('/api', createHealthRouter(prisma));
   app.use('/api/auth', authRouter);
   app.use('/api/tenants', authMiddleware, createTenantsRouter(prisma));
-  app.use('/api/admin', authMiddleware, createAdminRouter(prisma));
+  app.use('/api/admin', authMiddleware, requireRole('ADMIN'), createAdminRouter(prisma));
 
   // Global error handling
   app.use(errorHandler);

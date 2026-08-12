@@ -2,7 +2,7 @@
 // mktViewAI — Shared Core Domain Types
 // ─────────────────────────────────────────────────
 
-export type LLMProvider = 'openrouter' | 'opencode';
+export type LLMProvider = 'openrouter' | 'openai' | 'anthropic';
 
 export interface LLMModelOption {
   provider: LLMProvider;
@@ -41,7 +41,7 @@ export interface ProcessInfo {
   pid: number | null;
   status: 'running' | 'stopped' | 'crashed';
   uptimeSeconds: number;
-  memoryMb: number;
+  memoryMb: number | null;
   restartCount: number;
   lastStarted: string | null;
   lastError: string | null;
@@ -95,9 +95,7 @@ export interface AuthResponse {
 
 export interface LoginPayload {
   email: string;
-  password?: string;
-  clientId?: string;
-  role?: UserRole;
+  password: string;
 }
 
 export interface ChatMessage {
@@ -109,6 +107,14 @@ export interface ChatMessage {
 export interface ChatResponse {
   reply: string;
   tokensUsed: number;
-  provider: string;
+  promptTokens: number;
+  completionTokens: number;
+  provider: LLMProvider;
   model: string;
+}
+
+export interface TenantConnectivity {
+  connected: boolean;
+  checkedAt: string;
+  error?: string | null;
 }

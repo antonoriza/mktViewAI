@@ -24,9 +24,9 @@
    - **Encryption at Rest**: API keys are encrypted with **AES-256-GCM** in the SQLite database and injected exclusively into process environment variables (`PICOCLAW_LLM_API_KEY`).
    - **Visual Connection Badge**: Clients see a prominent visual badge: **"IA CONECTADA 🟢"** or **"IA DESCONECTADA 🔴"**.
 
-4. **Supported LLM Engines**:
-   - **OpenRouter API** (`https://openrouter.ai/api/v1`): Multi-provider model access (OpenAI GPT-4o Mini, Claude 3.5 Sonnet, DeepSeek R1, Llama 3.3 70B).
-   - **OpenCode API** (`https://api.opencode.ai/v1`): Dedicated coding/agentic model endpoints.
+4. **Supported LLM Providers**:
+   - **OpenRouter API** (`https://openrouter.ai/api/v1`): multi-provider model access (GPT-4o Mini, Claude 3.5 Sonnet, DeepSeek R1, Llama 3.3 70B).
+   - **OpenAI API** (`https://api.openai.com/v1`) and **Anthropic API** (`https://api.anthropic.com/v1`) direct endpoints.
 
 5. **Ultra-Lean Resource Footprint**:
    - **Database**: SQLite via Prisma (`prisma/dev.db`) for zero RAM overhead.
@@ -84,31 +84,50 @@ npm run dev:admin-ui
 
 ### 3. Access Application UIs
 
-- 👤 **Client Dashboard Login**: `http://localhost:3002/login`
-- 👑 **Owner Admin Console**: `http://localhost:3003/login`
+- 👤 **Client Portal (Login)**: `http://localhost:3002/login`
+- 👑 **Admin Console (Login)**: `http://localhost:3003/login`
 - ⚙️ **Control Plane API**: `http://localhost:3001/api/health`
+
+### 4. Initialize the Database
+
+```bash
+npm run db:push   # create/update schema
+npm run db:seed   # create accounts from environment (see .env / .env.example)
+```
+
+`npm run db:seed` is idempotent; use `SEED_FORCE=true` to wipe and reseed.
 
 ---
 
-## 🔐 Credentials & Quick Demo Login
+## 🔐 Accounts & Real Provisioning Flow
 
-For rapid testing, both UIs feature an interactive role selector:
+Accounts are configured through environment variables (`.env`), never hardcoded:
 
-- **Admin Credentials**:
-  - Email: `admin@mktview.ai`
-  - Password: `mktview-owner-2026`
-- **Client Selection**:
-  - Select any pre-seeded client account from the dropdown (`Cliente Demo - Alpha`, `Acme Corp Support Bot`, `Research Assistant`).
+- **Admin (Console Owner)** — `SEED_OWNER_EMAIL` / `SEED_OWNER_PASSWORD` (defaults `admin@mktview.ai`).
+- **Client account** — `SEED_CLIENT_EMAIL` / `SEED_CLIENT_PASSWORD` (defaults `cliente@mktview.ai`).
+
+Both portals authenticate with email + password only. The client portal accepts client accounts; the admin console accepts admin accounts.
+
+**Important — provider API keys are real data, not fake:** the seed creates the client tenant *without* a provider key. To bring a client online:
+
+1. Log into the Admin Console → **Gestión de Clientes** → **Aprovisionar Nuevo Cliente** (or edit an existing client) and enter a real provider API key (OpenRouter / OpenAI / Anthropic). It is stored encrypted with AES-256-GCM.
+2. The client dashboard performs a real connectivity check against the provider and shows **IA CONECTADA / IA DESCONECTADA** accordingly.
+3. Chat requests are sent to the real LLM provider API and token usage/cost is recorded per client for billing.
+
+The optional per-tenant agent binary (`AGENT_BINARY_PATH`) supervises long-running agent processes; when no binary is deployed, process supervision reports that honestly instead of simulating a process.
 
 ---
 
 ## 🛡️ Security & Production Best Practices
 
-- [x] **AES-256-GCM Encryption**: Encrypted storage of LLM API keys at rest.
-- [x] **Sandboxed Workspaces**: Each client agent executes inside an isolated workspace directory (`data/tenants/{id}/workspace`) with command execution blacklisting (`rm -rf`, `dd`, `shutdown`).
-- [x] **Ring-Buffer Log Sanitization**: Maximum 500 lines per client process in memory with automatic third-party brand stripping.
-- [x] **Process Supervision**: Automatic auto-restart on process failure with exponential backoff.
-- [x] **Static Export Frontends**: Zero Node.js runtime overhead on frontend servers.
+- [x] **Signed session tokens (HMAC-SHA256, TTL configurable)**: validated on every API request; clients are scoped to their own tenant only.
+- [x] **Role-enforced routes**: management, provisioning and system metrics are admin-only; clients can only read their own service and use the chat.
+- [x] **AES-256-GCM Encryption**: API keys encrypted at rest, never returned to the client UI.
+- [x] **CORS allowlist**: origins configured via `CORS_ORIGINS`.
+- [x] **Sandboxed Workspaces**: each client agent executes inside an isolated workspace directory (`data/tenants/{id}/workspace`) with command execution blacklisting (`rm -rf`, `dd`, `shutdown`).
+- [x] **Ring-Buffer Log Sanitization**: max 500 lines per client process in memory with automatic third-party brand stripping.
+- [x] **Process Supervision**: automatic auto-restart on process failure with exponential backoff.
+- [x] **Static Export Frontends**: zero Node.js runtime overhead on frontend servers.
 
 ---
 

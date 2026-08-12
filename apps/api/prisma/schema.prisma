@@ -26,6 +26,7 @@ model Tenant {
   llmProvider String   @default("openrouter") // openrouter, opencode
   llmModel    String   @default("openai/gpt-4o-mini")
   llmApiKey   String   // Encrypted string at rest
+  maxMemoryMb Int?
   createdAt   DateTime @default(now())
   updatedAt   DateTime @updatedAt
 
